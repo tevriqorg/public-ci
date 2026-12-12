@@ -1,0 +1,58 @@
+name: AIBOXPhotos
+options:
+  bundleIdPrefix: org.tevriq.aibox
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  xcodeVersion: "15.0"
+
+packages:
+  AIBOXMediaKit:
+    path: AIBOXMediaKit
+
+targets:
+  AIBOXPhotosMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: AIBOXPhotosMac
+    dependencies:
+      - package: AIBOXMediaKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.tevriq.aibox.photos.mac
+        PRODUCT_NAME: AIBOX Photos
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ENABLE_APP_SANDBOX: NO
+        SWIFT_VERSION: "5.9"
+    info:
+      path: AIBOXPhotosMac/Info.plist
+      properties:
+        CFBundleDisplayName: AIBOX Photos
+        NSLocalNetworkUsageDescription: "连接局域网内的 Mac mini AIBOX 媒体中心以进行跨机去重与原件同步。"
+        NSRemovableVolumesUsageDescription: "扫描已插入的相机 SD 卡以导入新照片和视频。"
+
+  AIBOXPhotosiOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: AIBOXPhotosiOS
+    dependencies:
+      - package: AIBOXMediaKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.tevriq.aibox.photos.ios
+        PRODUCT_NAME: AIBOX Photos
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: AIBOXPhotosiOS/Info.plist
+      properties:
+        CFBundleDisplayName: AIBOX Photos
+        UILaunchScreen: {}
+        NSPhotoLibraryUsageDescription: "读取本机照片与视频以增量同步至你的 Mac mini AIBOX 媒体中心（绝不自动删除手机原件）。"
+        NSPhotoLibraryAddUsageDescription: "在需要时将从 AIBOX 媒体中心取回的原件保存到系统相册。"
+        NSLocalNetworkUsageDescription: "连接局域网内的 Mac mini AIBOX 媒体中心以同步图库与检索 AIBOX 知识索引。"
