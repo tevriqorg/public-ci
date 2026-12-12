@@ -86,9 +86,15 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           e="$RUNNER_TEMP/p14r4-evidence"
-          adb root
-          adb wait-for-device
-          test "$(adb shell id -u | tr -d '\r')" = 0
+          guest_uid=
+          for attempt in 1 2 3 4 5; do
+            if timeout 15s adb wait-for-device && timeout 10s adb root && timeout 15s adb wait-for-device; then
+              guest_uid="$(timeout 10s adb shell id -u | tr -d '\r' || true)"
+              test "$guest_uid" != 0 || break
+            fi
+            sleep 2
+          done
+          test "$guest_uid" = 0
           # Restrict the whole disposable emulator guest before installing either APK.
           # ADB uses the emulator transport, while the fixture binds to guest 127.0.0.1.
           for fw in iptables ip6tables; do
