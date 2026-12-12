@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      SOURCE_SHA: '310e226d8795b82cf4448b3a723861e3ece08221'
+      SOURCE_SHA: 'f0d6feb41ae13b27624e4d55888b2c8fc1557fe7'
     steps:
       - name: Check out the exact reviewed public Android candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -34,6 +34,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -f app/src/androidTest/java/me/rerere/rikkahub/ui/activity/P14R4EntryInstrumentedTest.kt
+          test -f app/src/androidTest/fixtures/p14_native_generation_stub.py
+          test -f app/src/androidTest/java/me/rerere/rikkahub/data/remote/p14/P14NativeGenerationInstrumentedTest.kt
           mkdir -p "$RUNNER_TEMP/p14r4-evidence"
           printf '%s\n' "$SOURCE_SHA" > "$RUNNER_TEMP/p14r4-evidence/SOURCE_SHA"
       - name: Set up JDK 21 and restore this repo’s Gradle dependency cache
@@ -243,10 +245,108 @@ jobs:
             adb logcat -b crash -d -t 100 > "$e/synthetic-guest-crashes.txt" || true
             exit 1
           fi
+          # Only this GitHub-hosted disposable emulator can be reset for the two profiles.
+          serial="$(adb get-serialno)"
+          [[ "$serial" =~ ^emulator-[0-9]+$ ]]
+          fixture_port=18514
+          fixture_pid=
+          cleanup_native_fixture() {
+            adb -s "$serial" reverse --remove "tcp:$fixture_port" >/dev/null 2>&1 || true
+            if test -n "$fixture_pid"; then kill "$fixture_pid" 2>/dev/null || true; wait "$fixture_pid" 2>/dev/null || true; fi
+            rm -f "$RUNNER_TEMP/p14r4-native-stub.log"
+          }
+          trap cleanup_native_fixture EXIT
+          if adb -s "$serial" reverse --list | grep -q '[^[:space:]]'; then
+            echo 'Unexpected pre-existing ADB reverse mapping; not starting the synthetic host fixture.'
+            exit 1
+          fi
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" python3 -u \
+            app/src/androidTest/fixtures/p14_native_generation_stub.py --port "$fixture_port" \
+            > "$RUNNER_TEMP/p14r4-native-stub.log" 2>&1 &
+          fixture_pid=$!
+          fixture_ready=0
+          for attempt in {1..15}; do
+            if curl --noproxy 127.0.0.1 --proto '=http' --fail --silent --max-time 2 \
+              -H 'X-Synthetic-Fixture: p14-native-generation' \
+              "http://127.0.0.1:$fixture_port/__evidence" >/dev/null; then
+              fixture_ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$fixture_ready" -eq 1
+          kill -0 "$fixture_pid"
+          # We already verified IPv4+IPv6 non-loopback OUTPUT blocking before the APKs
+          # were installed. Expose only the one reviewed synthetic TCP port via ADB.
+          adb -s "$serial" reverse --no-rebind "tcp:$fixture_port" "tcp:$fixture_port"
+          adb -s "$serial" reverse --list | awk -v port="tcp:$fixture_port" \
+            'NF { n++; if ($(NF-1) == port && $NF == port) good++ } END { exit !(n == 1 && good == 1) }'
+          native_result=0
+          for label in A B; do
+            adb -s "$serial" shell am force-stop me.rerere.rikkahub.debug
+            adb -s "$serial" shell pm clear me.rerere.rikkahub.debug | tr -d '\r' | grep -Fqx Success
+            adb -s "$serial" shell pm clear me.rerere.rikkahub.debug.test | tr -d '\r' | grep -Fqx Success
+            adb -s "$serial" logcat -b crash -c
+            out="$e/native-profile-$label.txt"
+            part_result=0
+            timeout 240s adb -s "$serial" shell am instrument -w -r \
+              -e p14SyntheticDevice "$label" -e p14SyntheticPort "$fixture_port" \
+              -e class me.rerere.rikkahub.data.remote.p14.P14NativeGenerationInstrumentedTest \
+              me.rerere.rikkahub.debug.test/androidx.test.runner.AndroidJUnitRunner |
+              tr -d '\r' | tee "$out" || part_result=1
+            if ! grep -Fqx 'OK (1 test)' "$out" ||
+              test "$(grep -c '^INSTRUMENTATION_STATUS_CODE: 0$' "$out" || true)" -ne 1 ||
+              grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[0-9]+' "$out"; then
+              part_result=1
+            fi
+            if test "$part_result" -ne 0; then
+              native_result=1
+              adb -s "$serial" logcat -b crash -d -t 100 > "$e/native-profile-$label-crashes.txt" || true
+            fi
+          done
+          test "$native_result" -eq 0
+          PYTHONOPTIMIZE=0 python3 - "$fixture_port" "$e/native-fixture-invariants.txt" <<'NATIVE_REPORT'
+          import collections
+          import json
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          url = "http://127.0.0.1:" + sys.argv[1] + "/__evidence"
+          request = urllib.request.Request(url, headers={"X-Synthetic-Fixture": "p14-native-generation"})
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          with opener.open(request, timeout=5) as response:
+              state = json.load(response)
+          entry = "existing-entry"
+          ids = {"existing-entry-chat": entry, "existing-free-chat": None}
+          assert state["entry_ids"] == [entry]
+          assert set(state["conversation_ids"]) == set(ids)
+          assert not state["violations"]
+          turns = state["turns"]
+          assert len(turns) == 4
+          assert len({t["message_id"] for t in turns}) == 4
+          assert collections.Counter((t["device"], t["conversation_id"]) for t in turns) == {
+              (label, conversation): 1 for label in ("A", "B") for conversation in ids
+          }
+          for turn in turns:
+              profile = turn["device"]
+              assert turn["entry_id"] == ids[turn["conversation_id"]]
+              assert turn["final"] == "deterministic final:" + turn["text"]
+              assert turn["completion_attempts"] == 1
+              assert len(turn["operation_ids"]) == 1
+              if profile == "A":
+                  assert turn["accepted_order"] == ["completion", "rest"] and turn["rest_attempts"] >= 1
+              else:
+                  assert turn["accepted_order"] == ["rest", "completion"] and turn["rest_attempts"] >= 2
+          Path(sys.argv[2]).write_text(
+              "Synthetic shared fixture: profiles=2, turns=4, entries=1, conversations=2, violations=0.\n"
+              "Existing IDs preserved; completion-first and REST-first order verified; lost acknowledgement recovered.\n"
+          )
+          NATIVE_REPORT
           {
             printf '### P14R4 synthetic Android gate\n\n'
             printf 'Source: `%s`\n\n' "$SOURCE_SHA"
-            printf 'AndroidJUnitRunner: **13 tests passed** on an egress-blocked API 35 emulator.\n'
+            printf 'AndroidJUnitRunner: **13 base tests passed**, plus **1 native generation test per fresh synthetic profile** on an egress-blocked API 35 emulator.\n'
           } >> "$GITHUB_STEP_SUMMARY"
           SH
           bash -n "$RUNNER_TEMP/p14r4-instrument.sh"
