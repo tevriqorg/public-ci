@@ -1,6 +1,10 @@
 name: P2 128 Media Tiering & Multi-Platform Clients CI
 
 on:
+  pull_request:
+    paths:
+      - 'projects/p2-aibox-128/**'
+      - '.github/workflows/p2-128-media-tiering.yml'
   push:
     branches: [main]
     paths:
