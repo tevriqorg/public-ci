@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      SOURCE_SHA: 'b82beb37f79e7ba7185ad18d713c640469c7150a'
+      SOURCE_SHA: 'd21da38d34bdc257b7dd4e90ee17c497891ddd37'
     steps:
       - name: Check out the exact reviewed public Android candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
