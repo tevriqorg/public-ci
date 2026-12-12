@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      SOURCE_SHA: 'f0d6feb41ae13b27624e4d55888b2c8fc1557fe7'
+      SOURCE_SHA: 'c387c9963084468cccfac0edd77d53a0bfdde103'
     steps:
       - name: Check out the exact reviewed public Android candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -240,14 +240,30 @@ jobs:
             grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[0-9]+' "$e/instrumentation.txt"; then
             result=1
           fi
-          if test "$result" -ne 0; then
-            # Only the freshly cleared crash buffer of this disposable synthetic guest.
+          base_result="$result"
+          base_passed="$(grep -c '^INSTRUMENTATION_STATUS_CODE: 0$' "$e/instrumentation.txt" || true)"
+          result_word() {
+            if test "$1" -eq 0; then printf 'PASS'; else printf 'FAIL'; fi
+          }
+          printf 'Activity: %s (%s/13 passed).\n' "$(result_word "$base_result")" "$base_passed" > "$e/activity-result.txt"
+          printf 'NOT RUN (native isolation and app checks required).\n' > "$e/native-profile-A-status.txt"
+          printf 'NOT RUN (native isolation and app checks required).\n' > "$e/native-profile-B-status.txt"
+          printf 'NOT RUN (native fixture required).\n' > "$e/native-fixture-status.txt"
+          if test "$base_result" -ne 0; then
+            # Keep diagnostics while allowing the independently isolated A/B scenario to run.
             adb logcat -b crash -d -t 100 > "$e/synthetic-guest-crashes.txt" || true
-            exit 1
           fi
           # Only this GitHub-hosted disposable emulator can be reset for the two profiles.
           serial="$(adb get-serialno)"
           [[ "$serial" =~ ^emulator-[0-9]+$ ]]
+          test "$(adb -s "$serial" shell id -u | tr -d '\r')" = 0
+          for fw in iptables ip6tables; do
+            adb -s "$serial" shell "$fw -w -S OUTPUT" | tr -d '\r' > "$e/native-$fw-output.txt"
+            test "$(sed -n '2p' "$e/native-$fw-output.txt")" = '-A OUTPUT -o lo -j ACCEPT'
+            sed -n '3p' "$e/native-$fw-output.txt" | grep -Eq '^-A OUTPUT -j REJECT( --reject-with [a-z0-9-]+)?$'
+          done
+          adb -s "$serial" shell pm path me.rerere.rikkahub.debug | grep -q '^package:'
+          adb -s "$serial" shell pm path me.rerere.rikkahub.debug.test | grep -q '^package:'
           fixture_port=18514
           fixture_pid=
           cleanup_native_fixture() {
@@ -282,6 +298,7 @@ jobs:
           adb -s "$serial" reverse --list | awk -v port="tcp:$fixture_port" \
             'NF { n++; if ($(NF-1) == port && $NF == port) good++ } END { exit !(n == 1 && good == 1) }'
           native_result=0
+          declare -A native_codes=()
           for label in A B; do
             adb -s "$serial" shell am force-stop me.rerere.rikkahub.debug
             adb -s "$serial" shell pm clear me.rerere.rikkahub.debug | tr -d '\r' | grep -Fqx Success
@@ -299,13 +316,15 @@ jobs:
               grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[0-9]+' "$out"; then
               part_result=1
             fi
+            native_codes["$label"]="$part_result"
+            printf 'Native profile %s: %s.\n' "$label" "$(result_word "$part_result")" > "$e/native-profile-$label-status.txt"
             if test "$part_result" -ne 0; then
               native_result=1
               adb -s "$serial" logcat -b crash -d -t 100 > "$e/native-profile-$label-crashes.txt" || true
             fi
           done
-          test "$native_result" -eq 0
-          PYTHONOPTIMIZE=0 python3 - "$fixture_port" "$e/native-fixture-invariants.txt" <<'NATIVE_REPORT'
+          native_protocol_result=0
+          PYTHONOPTIMIZE=0 python3 - "$fixture_port" "$e/native-fixture-invariants.txt" <<'NATIVE_REPORT' || native_protocol_result=$?
           import collections
           import json
           import sys
@@ -319,6 +338,11 @@ jobs:
               state = json.load(response)
           entry = "existing-entry"
           ids = {"existing-entry-chat": entry, "existing-free-chat": None}
+          safe_counts = (
+              f"Synthetic fixture counts: turns={len(state['turns'])}, entries={len(state['entry_ids'])}, "
+              f"conversations={len(state['conversation_ids'])}, violations={len(state['violations'])}.\n"
+          )
+          Path(sys.argv[2]).write_text(safe_counts)
           assert state["entry_ids"] == [entry]
           assert set(state["conversation_ids"]) == set(ids)
           assert not state["violations"]
@@ -343,11 +367,15 @@ jobs:
               "Existing IDs preserved; completion-first and REST-first order verified; lost acknowledgement recovered.\n"
           )
           NATIVE_REPORT
+          printf 'Shared native fixture invariants: %s.\n' "$(result_word "$native_protocol_result")" > "$e/native-fixture-status.txt"
           {
             printf '### P14R4 synthetic Android gate\n\n'
             printf 'Source: `%s`\n\n' "$SOURCE_SHA"
-            printf 'AndroidJUnitRunner: **13 base tests passed**, plus **1 native generation test per fresh synthetic profile** on an egress-blocked API 35 emulator.\n'
-          } >> "$GITHUB_STEP_SUMMARY"
+            printf 'Activity: %s (%s/13 passed).\n' "$(result_word "$base_result")" "$base_passed"
+            printf 'Native profile A: %s. Native profile B: %s. Shared fixture invariants: %s.\n' \
+              "$(result_word "${native_codes[A]}")" "$(result_word "${native_codes[B]}")" "$(result_word "$native_protocol_result")"
+          } | tee "$e/synthetic-summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          test "$base_result" -eq 0 && test "$native_result" -eq 0 && test "$native_protocol_result" -eq 0
           SH
           bash -n "$RUNNER_TEMP/p14r4-instrument.sh"
       - name: Run the R4 Android UI from the actual Activity against its loopback fixture
