@@ -71,12 +71,68 @@ jobs:
           }
           JSON
           printf 'P14_BUILD_SUFFIX=p14-%s\n' "${SOURCE_SHA:0:8}" >> "$GITHUB_ENV"
+      - name: Probe the unchanged official Gradle repositories
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/p14r4-evidence"
+          probe() {
+            local name="$1" address="$2" result status=0
+            result="$(curl --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 20 --location --max-redirs 4 --silent --output /dev/null --write-out '%{http_code}, redirects=%{num_redirects}' "$address" 2>/dev/null)" || status=$?
+            printf '%s: HTTP %s, curl status=%s\n' "$name" "${result:-000}" "$status"
+          }
+          portal=https://plugins.gradle.org/m2
+          impl="$portal/org/gradle/kotlin/gradle-kotlin-dsl-plugins/6.6.4/gradle-kotlin-dsl-plugins-6.6.4"
+          {
+            probe 'Kotlin DSL plugin marker 6.6.4' "$portal/org/gradle/kotlin/kotlin-dsl/org.gradle.kotlin.kotlin-dsl.gradle.plugin/6.6.4/org.gradle.kotlin.kotlin-dsl.gradle.plugin-6.6.4.pom"
+            probe 'Kotlin DSL implementation POM 6.6.4' "$impl.pom"
+            probe 'Kotlin DSL implementation module 6.6.4' "$impl.module"
+            probe 'Kotlin DSL implementation JAR 6.6.4' "$impl.jar"
+            probe 'Kotlin JVM plugin implementation POM 2.3.21' 'https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/2.3.21/kotlin-gradle-plugin-2.3.21.pom'
+          } | tee "$e/official-gradle-probes.txt"
       - name: Build the temporary x86_64 app and instrumentation APKs
         run: |
           set -euo pipefail
           chmod +x gradlew
           # The local debug identity is ephemeral and used only to install on this guest.
-          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
+          log="$RUNNER_TEMP/p14r4-gradle-raw.log"
+          trap 'rm -f "$log"' EXIT
+          build_status=0
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace --info > "$log" 2>&1 || build_status=$?
+          if test "$build_status" -ne 0; then
+            python3 - "$log" "$RUNNER_TEMP/p14r4-evidence/gradle-failure.txt" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          urls = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\]\)'\"]+")
+          wanted = re.compile(r"Resource missing|Failed to get resource|Could not (GET|HEAD|resolve)|Received status code|Plugin \[id:.*was not found|Searched in the following repositories|Execution failed for task|^e: |^BUILD FAILED", re.I)
+          private = re.compile(r"authori[sz]ation|bearer|token|secret|cookie|credential|password|api.?key|environment|proxy.?auth|user.?info", re.I)
+          approved_hosts = {"plugins.gradle.org", "plugins-artifacts.gradle.org", "repo.maven.apache.org", "repo1.maven.org", "dl.google.com", "maven.google.com", "services.gradle.org"}
+
+          def redact(match):
+              try:
+                  host = urlsplit(match.group(0)).hostname
+              except ValueError:
+                  host = None
+              return "<" + host + "/...>" if host in approved_hosts else "<redacted URL or local path>"
+
+          output = []
+          for line in lines:
+              if not wanted.search(line) or private.search(line):
+                  continue
+              safe = urls.sub(redact, line)
+              output.append(safe[:400])
+          if not output:
+              output = ["Gradle failed; no allowlisted diagnostic lines were available."]
+          result = "\n".join(output[-100:]) + "\n"
+          Path(sys.argv[2]).write_text(result)
+          print(result, end="")
+          PY
+            exit "$build_status"
+          fi
+          echo 'Gradle built the temporary APKs successfully.'
       - name: Require KVM and prepare a loopback-only instrumentation script
         run: |
           set -euo pipefail
@@ -149,7 +205,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: p14r4-synthetic-emulator-evidence-${{ env.SOURCE_SHA }}
+          name: p14r4-synthetic-emulator-evidence-${{ env.SOURCE_SHA }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/p14r4-evidence/
           if-no-files-found: error
           retention-days: 7
