@@ -1,0 +1,192 @@
+name: P14R4 isolated cross-client gate
+on:
+  push:
+    branches: ['ci/p14r4-isolated-9b91006e5b64e1c7']
+    paths: ['.github/workflows/p14r4-isolated-check.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository_id == '1426262526' && github.repository == 'tevriqorg/public-ci' && github.ref == 'refs/heads/ci/p14r4-isolated-9b91006e5b64e1c7' && github.actor_id == '318064862' && github.run_attempt == '1' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment:
+      name: 'p14x-9b91006e5b64e1c7'
+      deployment: false
+    env:
+      ANDROID_SHA: '17629992e889601264ab26915fa8f86aac90a927'
+    steps:
+      - name: Require the default hosted x64 VM and KVM
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+          command -v node >/dev/null
+      - name: Unseal A in volatile storage
+        env:
+          ENVELOPE: ${{ secrets.P14_X_A_KEY }}
+          PART_0: ${{ secrets.P14_X_A_0 }}
+        shell: bash
+        run: |
+          set -eu
+          node - <<'P14JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const crypto = require("node:crypto");
+          const zlib = require("node:zlib");
+          const env = process.env;
+          const ok = value => { if (!value) throw new Error("guard"); };
+          try {
+            process.umask(0o077);
+            const phase = "a";
+            const deadline = Number("1797132926");
+            ok(env.GITHUB_RUN_ATTEMPT === "1" && Date.now() / 1000 <= deadline);
+            const aad = [env.GITHUB_REPOSITORY_ID, env.GITHUB_REF, env.GITHUB_SHA, phase, deadline].join("|");
+            const input = Buffer.from(Array.from({length: 1}, (_, i) => env["PART_" + i]).join(""), "base64");
+            const key = Buffer.from(env.ENVELOPE, "base64");
+            ok(key.length === 32 && input.length > 28);
+            const opener = crypto.createDecipheriv("aes-256-gcm",key,input.subarray(0,12));
+            opener.setAuthTag(input.subarray(-16));
+            opener.setAAD(Buffer.from(aad));
+            const data = zlib.gunzipSync(Buffer.concat([opener.update(input.subarray(12,-16)),opener.final()]), {maxOutputLength: 2097152});
+            ok(crypto.createHash("sha256").update(data).digest("hex") === "09d7918c9b368ab92f6f031debe2a4a4f1b38d78540598dde0aa816b9662f24b");
+            const pack = JSON.parse(data.toString("utf-8"));
+            ok(pack.phase === phase && pack.files.length === 5);
+            const outer = path.join(env.RUNNER_TEMP,"p14-x");
+            if (phase === "a") fs.mkdirSync(outer, {mode: 0o700});
+            ok(fs.realpathSync(outer) === outer);
+            const dest = path.join(outer,phase);
+            fs.mkdirSync(dest,{mode: 0o700});
+            for (const [name, value, digest] of pack.files) {
+              ok(name.split("/").every(s => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(s)));
+              const file = path.join(dest,name);
+              const body = Buffer.from(value,"base64");
+              ok(crypto.createHash("sha256").update(body).digest("hex") === digest);
+              fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+              fs.writeFileSync(file,body,{flag:"wx",mode:0o600});
+            }
+            console.log("Verified ephemeral input integrity.");
+          } catch {
+            console.error("::error::One-use input unavailable, expired or invalid.");
+            process.exit(1);
+          }
+          P14JS
+      - name: Read-only preflight before dependency downloads
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/p14-x/a/check.sh" preflight
+      - name: Check out public Android only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: tevriqorg/rikkahub
+          ref: ${{ env.ANDROID_SHA }}
+          path: android
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify the immutable Android checkout
+        run: |
+          set -euo pipefail
+          test "$(git -C android rev-parse HEAD)" = "$ANDROID_SHA"
+          bash "$RUNNER_TEMP/p14-x/a/check.sh" overlay
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 11
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Only ephemeral Android packages
+        run: bash "$RUNNER_TEMP/p14-x/a/check.sh" build
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Unseal B in volatile storage
+        env:
+          ENVELOPE: ${{ secrets.P14_X_B_KEY }}
+          PART_0: ${{ secrets.P14_X_B_0 }}
+          PART_1: ${{ secrets.P14_X_B_1 }}
+          PART_2: ${{ secrets.P14_X_B_2 }}
+          PART_3: ${{ secrets.P14_X_B_3 }}
+          PART_4: ${{ secrets.P14_X_B_4 }}
+          PART_5: ${{ secrets.P14_X_B_5 }}
+          PART_6: ${{ secrets.P14_X_B_6 }}
+          PART_7: ${{ secrets.P14_X_B_7 }}
+        shell: bash
+        run: |
+          set -eu
+          node - <<'P14JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const crypto = require("node:crypto");
+          const zlib = require("node:zlib");
+          const env = process.env;
+          const ok = value => { if (!value) throw new Error("guard"); };
+          try {
+            process.umask(0o077);
+            const phase = "b";
+            const deadline = Number("1797135626");
+            ok(env.GITHUB_RUN_ATTEMPT === "1" && Date.now() / 1000 <= deadline);
+            const aad = [env.GITHUB_REPOSITORY_ID, env.GITHUB_REF, env.GITHUB_SHA, phase, deadline].join("|");
+            const input = Buffer.from(Array.from({length: 8}, (_, i) => env["PART_" + i]).join(""), "base64");
+            const key = Buffer.from(env.ENVELOPE, "base64");
+            ok(key.length === 32 && input.length > 28);
+            const opener = crypto.createDecipheriv("aes-256-gcm",key,input.subarray(0,12));
+            opener.setAuthTag(input.subarray(-16));
+            opener.setAAD(Buffer.from(aad));
+            const data = zlib.gunzipSync(Buffer.concat([opener.update(input.subarray(12,-16)),opener.final()]), {maxOutputLength: 2097152});
+            ok(crypto.createHash("sha256").update(data).digest("hex") === "ea8b6319b6bca86bd1116a8dc8a6b569e906834ec65507f7ec5d5c5ea34fff57");
+            const pack = JSON.parse(data.toString("utf-8"));
+            ok(pack.phase === phase && pack.files.length === 53);
+            const outer = path.join(env.RUNNER_TEMP,"p14-x");
+            if (phase === "a") fs.mkdirSync(outer, {mode: 0o700});
+            ok(fs.realpathSync(outer) === outer);
+            const dest = path.join(outer,phase);
+            fs.mkdirSync(dest,{mode: 0o700});
+            for (const [name, value, digest] of pack.files) {
+              ok(name.split("/").every(s => /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(s)));
+              const file = path.join(dest,name);
+              const body = Buffer.from(value,"base64");
+              ok(crypto.createHash("sha256").update(body).digest("hex") === digest);
+              fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+              fs.writeFileSync(file,body,{flag:"wx",mode:0o600});
+            }
+            console.log("Verified ephemeral input integrity.");
+          } catch {
+            console.error("::error::One-use input unavailable, expired or invalid.");
+            process.exit(1);
+          }
+          P14JS
+      - name: Install isolated loopback components
+        run: bash "$RUNNER_TEMP/p14-x/b/check.sh" server
+      - name: Build the Web client
+        run: bash "$RUNNER_TEMP/p14-x/b/check.sh" web
+      - name: Verify post-build capacity
+        run: bash "$RUNNER_TEMP/p14-x/a/check.sh" disk
+      - name: Exercise the browser and Android on one disposable service
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect
+          disable-animations: true
+          emulator-boot-timeout: 300
+          force-avd-creation: true
+          script: bash "$RUNNER_TEMP/p14-x/b/check.sh" smoke
+      - name: Remove transient checkout inputs, debug packages and runtime data
+        if: always()
+        run: |
+          set -euo pipefail
+          [[ -n "${RUNNER_TEMP:-}" && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          rm -rf -- "$RUNNER_TEMP/p14-x" "$RUNNER_TEMP/p14-private-smoke-apks"
+          if [[ -d "$GITHUB_WORKSPACE/android" && ! -L "$GITHUB_WORKSPACE/android" ]]; then
+            git -C "$GITHUB_WORKSPACE/android" clean -ffdqx >/dev/null 2>&1 || { echo '::error::Checkout cleanup incomplete'; exit 1; }
+          fi
