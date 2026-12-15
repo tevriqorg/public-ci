@@ -1,9 +1,9 @@
-name: P14R4 personal Android native chat regression
+name: P14R4 final Android streaming and upgrade gate
 
 # A draft-only gate: it cannot start on main, forks, or mutable external inputs.
 on:
   push:
-    branches: [ci/p14r4-personal-chat-regression-20261215]
+    branches: [ci/p14r4-stream-final-gate-20261215]
     paths:
       - '.github/workflows/p14r4-personal-chat-regression.yml'
 
@@ -11,16 +11,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: p14r4-personal-chat-regression
+  group: p14r4-stream-final-gate
   cancel-in-progress: false
 
 jobs:
   synthetic-r4:
-    if: github.repository == 'tevriqorg/public-ci' && github.ref == 'refs/heads/ci/p14r4-personal-chat-regression-20261215'
+    if: github.repository == 'tevriqorg/public-ci' && github.ref == 'refs/heads/ci/p14r4-stream-final-gate-20261215'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      SOURCE_SHA: '4a7468ada6e6336ef587fa447ed027cd933921f7'
+      SOURCE_SHA: '2f859cd4fb31a602e0c938208bad7651e246809d'
       P14_SYNTHETIC_UI_TEST: 'true'
     steps:
       - name: Check out the exact reviewed public Android candidate
@@ -138,7 +138,7 @@ jobs:
           log="$RUNNER_TEMP/p14r4-gradle-raw.log"
           trap 'rm -f "$log"' EXIT
           build_status=0
-          ./gradlew :app:testDebugUnitTest --tests '*P14R4HistoryProjectionTest' --tests '*P14NativeResumeTest' \
+          ./gradlew :app:testDebugUnitTest --tests '*P14R4HistoryProjectionTest' --tests '*P14NativeResumeTest' --tests '*P14LateFinalReconciliationTest' :ai:testDebugUnitTest --tests '*P14SnapshotStreamTest' \
             :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace --info > "$log" 2>&1 || build_status=$?
           if test "$build_status" -ne 0; then
             python3 - "$log" "$RUNNER_TEMP/p14r4-evidence/gradle-failure.txt" <<'PY'
@@ -180,7 +180,7 @@ jobs:
           from pathlib import Path
 
           report_dir = Path("app/build/test-results/testDebugUnitTest")
-          names = {"P14R4HistoryProjectionTest": 4, "P14NativeResumeTest": 5}
+          names = {"P14R4HistoryProjectionTest": 4, "P14NativeResumeTest": 5, "P14LateFinalReconciliationTest": 6}
           evidence = []
           for name, count in names.items():
               paths = list(report_dir.glob("TEST-*." + name + ".xml"))
@@ -192,6 +192,13 @@ jobs:
               ):
                   raise SystemExit(f"Unexpected JVM results: {name}")
               evidence.append(f"{name}: {count} passed")
+          stream = list(Path("ai/build/test-results/testDebugUnitTest").glob("TEST-*.P14SnapshotStreamTest.xml"))
+          if len(stream) != 1:
+              raise SystemExit("Missing snapshot decoder JVM report")
+          r = ET.parse(stream[0]).getroot()
+          if int(r.get("tests", "0")) != 2 or any(int(r.get(a, "0")) for a in ("failures", "errors", "skipped")):
+              raise SystemExit("Snapshot decoder JVM test failed")
+          evidence.append("P14SnapshotStreamTest: 2 passed")
           output = "\n".join(evidence) + "\n"
           Path(sys.argv[1]).write_text(output)
           print(output, end="")
@@ -245,13 +252,13 @@ jobs:
           adb shell am force-stop "$pkg"
           adb shell "run-as $pkg sh -c 'mkdir -p files && echo synthetic-194 > files/p14-upgrade-marker'"
           adb install -r "${app_apks[0]}"
-          adb shell dumpsys package "$pkg" | grep 'versionCode=199 ' >> "$e/upgrade.txt"
+          adb shell dumpsys package "$pkg" | grep 'versionCode=200 ' >> "$e/upgrade.txt"
           adb shell run-as "$pkg" cat files/p14-upgrade-marker | tr -d '\r' | grep -Fx synthetic-194 >> "$e/upgrade.txt"
           adb shell am start -W -n "$pkg/me.rerere.rikkahub.RouteActivity"
           sleep 8
           adb shell pidof "$pkg"
           adb shell run-as "$pkg" cat files/p14-upgrade-marker | tr -d '\r' | grep -Fx synthetic-194 >> "$e/upgrade.txt"
-          echo 'Guest 194 -> 199 in-place install and data marker retained through launch' >> "$e/upgrade.txt"
+          echo 'Guest 194 -> 200 in-place install and data marker retained through launch' >> "$e/upgrade.txt"
           adb install -r "${test_apks[0]}"
           adb logcat -b crash -c
           result=0
@@ -285,6 +292,36 @@ jobs:
               adb logcat -b crash -d -v raw | sed -nE 's/^(Caused by: )?([a-zA-Z0-9_.$]+(Exception|Error)).*/\1\2/p; /^[[:space:]]+at [a-zA-Z0-9_.$]+\([a-zA-Z0-9_.: -]+\)$/p' | head -100 | tee "$e/$method-frames.txt" || true
             else
               printf 'PASS %s\n' "$method" >> "$e/activity-result.txt"
+            fi
+          done
+          # Real production ChatService + SSE decoder on a disposable guest.
+          # Host fixture is synthetic and binds only loopback; ADB reverse is
+          # the sole guest path. No real model, P14 service, or credentials.
+          python3 app/src/androidTest/fixtures/p14_native_generation_stub.py --port 18514 > "$e/native-fixture.txt" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true; adb reverse --remove tcp:18514 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if grep -q 'synthetic loopback fixture ready' "$e/native-fixture.txt"; then break; fi
+            sleep 1
+          done
+          grep -q 'synthetic loopback fixture ready' "$e/native-fixture.txt"
+          adb reverse tcp:18514 tcp:18514
+          for device in A B; do
+            adb shell pm clear "$pkg" | grep -F Success
+            adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS
+            report="$e/native-stream-$device.txt"
+            status=0
+            timeout 240 adb shell am instrument -w -r \
+              -e class me.rerere.rikkahub.data.remote.p14.P14NativeGenerationInstrumentedTest#nativeSendCompletesExistingEntryAndFreeConversationWithoutForks \
+              -e p14SyntheticDevice "$device" -e p14SyntheticPort 18514 \
+              me.rerere.rikkahub.debug.test/androidx.test.runner.AndroidJUnitRunner |
+              tr -d '\r' | tee "$report" || status=1
+            if test "$status" != 0 || ! grep -Fqx 'OK (1 test)' "$report" ||
+              grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[0-9]+' "$report"; then
+              result=1
+              printf 'FAIL native streaming device %s\n' "$device" >> "$e/activity-result.txt"
+            else
+              printf 'PASS native streaming device %s\n' "$device" >> "$e/activity-result.txt"
             fi
           done
           exit "$result"
