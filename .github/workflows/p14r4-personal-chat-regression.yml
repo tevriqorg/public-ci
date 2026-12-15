@@ -232,20 +232,28 @@ jobs:
           adb install -r "${test_apks[0]}"
           adb logcat -b crash -c
           result=0
-          adb shell am instrument -w -r \
-            -e class me.rerere.rikkahub.ui.activity.P14R4EntryInstrumentedTest#actualStartAndContinueAiButtonsOpenSameNativeChat \
-            me.rerere.rikkahub.debug.test/androidx.test.runner.AndroidJUnitRunner |
-            tr -d '\r' | tee "$e/instrumentation.txt" || result=1
-          if ! grep -Fqx 'OK (1 test)' "$e/instrumentation.txt" ||
-            test "$(grep -c '^INSTRUMENTATION_STATUS_CODE: 0$' "$e/instrumentation.txt" || true)" -ne 1 ||
-            grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[0-9]+' "$e/instrumentation.txt"; then
-            result=1
-          fi
-          if test "$result" -eq 0; then
-            printf 'PASS: legacy notification replay silent; native Start and Continue buttons open the same conversation.\n' > "$e/activity-result.txt"
-          else
-            printf 'FAIL: native Start and Continue buttons.\n' > "$e/activity-result.txt"
-          fi
+          for method in actualStartAndContinueAiButtonsOpenSameNativeChat \
+              confirmedProfileKeepsItsCachedR4EntryWhenOffline \
+              actualInboxOpensUnboundEntryAndPreservesConflictDraftAcrossRecreation \
+              quickAddAndUnboundDetailExposePhotoScanFileAndVoiceContracts; do
+            report="$e/$method.txt"
+            adb logcat -b crash -c
+            status=0
+            timeout 150 adb shell am instrument -w -r \
+              -e class "me.rerere.rikkahub.ui.activity.P14R4EntryInstrumentedTest#$method" \
+              me.rerere.rikkahub.debug.test/androidx.test.runner.AndroidJUnitRunner |
+              tr -d '\r' | tee "$report" || status=1
+            if test "$status" != 0 || ! grep -Fqx 'OK (1 test)' "$report" ||
+              test "$(grep -c '^INSTRUMENTATION_STATUS_CODE: 0$' "$report" || true)" -ne 1 ||
+              grep -Eq 'FAILURES|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[0-9]+' "$report"; then
+              result=1
+              printf 'FAIL %s\n' "$method" >> "$e/activity-result.txt"
+              # Only class names and frame locations from this synthetic guest. No exception messages.
+              adb logcat -b crash -d -v raw | sed -nE 's/^(Caused by: )?([a-zA-Z0-9_.$]+(Exception|Error)).*/\1\2/p; /^[[:space:]]+at [a-zA-Z0-9_.$]+\([a-zA-Z0-9_.: -]+\)$/p' | head -100 | tee "$e/$method-frames.txt" || true
+            else
+              printf 'PASS %s\n' "$method" >> "$e/activity-result.txt"
+            fi
+          done
           exit "$result"
           SH
           bash -n "$RUNNER_TEMP/p14r4-instrument.sh"
