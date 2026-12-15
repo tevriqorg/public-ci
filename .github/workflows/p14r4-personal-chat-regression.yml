@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      SOURCE_SHA: '59edb1f253567fdc35c0ffcb28b8b5e29f3dc341'
+      SOURCE_SHA: '4a7468ada6e6336ef587fa447ed027cd933921f7'
       P14_SYNTHETIC_UI_TEST: 'true'
     steps:
       - name: Check out the exact reviewed public Android candidate
@@ -228,19 +228,52 @@ jobs:
           mapfile -t test_apks < <(find app/build/outputs/apk -type f -name '*androidTest.apk' | sort)
           test "${#app_apks[@]}" -eq 1
           test "${#test_apks[@]}" -eq 1
+          # Check the real 194 release before using a separate disposable copy on the guest.
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          old="$RUNNER_TEMP/194.apk"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$old" https://github.com/tevriqorg/rikkahub/releases/download/p14-rikkahub-3.1.1-test-944cf9cf/P14-Inbox-944cf9cf-fixed-arm64.apk
+          echo "4654a021055a367b15cee9a76b1c771e7bdfa9894cda59cc70bd99a00cae2ca6  $old" | sha256sum -c -
+          "$tools/apksigner" verify --print-certs "$old" | grep -F 'certificate SHA-256 digest: dfa33df904e4eb3ca30fdc61a1817dbec36d131a94a594663f7d79522430cc94'
+          # Same ephemeral Android debug identity as Gradle's x86_64 guest build. No release keys here.
+          "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --out "$RUNNER_TEMP/guest194.apk" "$old"
+          pkg=me.rerere.rikkahub.debug
+          adb shell getprop ro.product.cpu.abilist
+          adb install -r "$RUNNER_TEMP/guest194.apk"
+          adb shell dumpsys package "$pkg" | grep 'versionCode=194 ' > "$e/upgrade.txt"
+          adb shell am start -W -n "$pkg/me.rerere.rikkahub.RouteActivity"
+          sleep 7
+          adb shell am force-stop "$pkg"
+          adb shell "run-as $pkg sh -c 'mkdir -p files && echo synthetic-194 > files/p14-upgrade-marker'"
           adb install -r "${app_apks[0]}"
+          adb shell dumpsys package "$pkg" | grep 'versionCode=199 ' >> "$e/upgrade.txt"
+          adb shell run-as "$pkg" cat files/p14-upgrade-marker | tr -d '\r' | grep -Fx synthetic-194 >> "$e/upgrade.txt"
+          adb shell am start -W -n "$pkg/me.rerere.rikkahub.RouteActivity"
+          sleep 8
+          adb shell pidof "$pkg"
+          adb shell run-as "$pkg" cat files/p14-upgrade-marker | tr -d '\r' | grep -Fx synthetic-194 >> "$e/upgrade.txt"
+          echo 'Guest 194 -> 199 in-place install and data marker retained through launch' >> "$e/upgrade.txt"
           adb install -r "${test_apks[0]}"
           adb logcat -b crash -c
           result=0
           for method in actualStartAndContinueAiButtonsOpenSameNativeChat \
               confirmedProfileKeepsItsCachedR4EntryWhenOffline \
               actualInboxOpensUnboundEntryAndPreservesConflictDraftAcrossRecreation \
-              quickAddAndUnboundDetailExposePhotoScanFileAndVoiceContracts; do
+              quickAddAndUnboundDetailExposePhotoScanFileAndVoiceContracts \
+              quickAddSurvivesReopenWithoutCreatingChat \
+              pairedOldServiceAndAuthOrTemporaryFailuresKeepExistingInbox \
+              nativeHistorySurvivesUpgrade; do
+            # Isolate synthetic test state after the upgrade check, never clear within a scenario.
+            adb shell pm clear "$pkg" | grep -F Success
+            adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS
+            klass=me.rerere.rikkahub.ui.activity.P14R4EntryInstrumentedTest
+            if test "$method" = nativeHistorySurvivesUpgrade; then
+              klass=me.rerere.rikkahub.data.db.migrations.P14UpgradeTest
+            fi
             report="$e/$method.txt"
             adb logcat -b crash -c
             status=0
             timeout 150 adb shell am instrument -w -r \
-              -e class "me.rerere.rikkahub.ui.activity.P14R4EntryInstrumentedTest#$method" \
+              -e class "$klass#$method" \
               me.rerere.rikkahub.debug.test/androidx.test.runner.AndroidJUnitRunner |
               tr -d '\r' | tee "$report" || status=1
             if test "$status" != 0 || ! grep -Fqx 'OK (1 test)' "$report" ||
