@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
-      SOURCE_SHA: '9c88dc541da20fe7d9dbae292309867e7c20c177'
+      SOURCE_SHA: '59edb1f253567fdc35c0ffcb28b8b5e29f3dc341'
       P14_SYNTHETIC_UI_TEST: 'true'
     steps:
       - name: Check out the exact reviewed public Android candidate
@@ -242,7 +242,7 @@ jobs:
             result=1
           fi
           if test "$result" -eq 0; then
-            printf 'PASS: native Start and Continue buttons open the same conversation.\n' > "$e/activity-result.txt"
+            printf 'PASS: legacy notification replay silent; native Start and Continue buttons open the same conversation.\n' > "$e/activity-result.txt"
           else
             printf 'FAIL: native Start and Continue buttons.\n' > "$e/activity-result.txt"
           fi
