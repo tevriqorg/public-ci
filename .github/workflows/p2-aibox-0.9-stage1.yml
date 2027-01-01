@@ -1,0 +1,127 @@
+name: P2 AIBOX 0.9 Stage 1 regression and ARM64 build
+
+on:
+  pull_request:
+    paths: ['.github/workflows/p2-aibox-0.9-stage1.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WEKNORA_SHA: 9865240dbff9f6390344448e7a7ab622fc7e4be4
+
+jobs:
+  stage1-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: tevriqorg/WeKnora
+          ref: ${{ env.WEKNORA_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+
+      - name: Verify SQLite migrations (including 000038_temporal_binding_superseded_at)
+        run: |
+          set -euo pipefail
+          tmpdb="$RUNNER_TEMP/sqlite-mig.db"
+          for f in $(ls migrations/sqlite/*.up.sql | sort); do
+            sqlite3 "$tmpdb" < "$f"
+          done
+          sqlite3 "$tmpdb" "PRAGMA table_info(temporal_episode_bindings);" | grep -q '|superseded_at|'
+          sqlite3 "$tmpdb" < migrations/sqlite/000038_temporal_binding_superseded_at.down.sql
+          sqlite3 "$tmpdb" < migrations/sqlite/000038_temporal_binding_superseded_at.up.sql
+          echo "SQLite migrations verified through 000038"
+
+      - name: Stage 1 targeted regressions
+        run: |
+          set -euo pipefail
+          go test ./internal/application/service -run 'TestDerivedTemporalRejectsMismatchedChunkSnapshotAndWaitsForReindex|TestAIBOXQueryRespectsKBTemporalSwitchWithoutDegradingMixedScope|TestAIBOXQueryValidAtAndKnownAtRespectProjectionSupersession' -count=1 -v
+          go test ./internal/mcpserver -run 'TestGuardToolInjectsConfiguredOutputBudget' -count=1 -v
+
+      - name: Full affected-domain Go regression
+        run: |
+          set -euo pipefail
+          go test ./internal/types ./internal/application/service ./internal/application/repository ./internal/mcpserver ./internal/handler ./internal/router -count=1 -timeout=8m
+
+      - name: Build exact linux/amd64 server artifact & relocated smoke
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -o dist/weknora-server ./cmd/server
+          jieba_module="$(go list -m -f '{{.Dir}}' github.com/yanyiwu/gojieba)"
+          cp -a "$jieba_module/deps/cppjieba/dict" dist/jieba
+          cp "$jieba_module/LICENSE" dist/JIEBA_LICENSE
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          cp -a config migrations dist/
+          test -f dist/migrations/versioned/000122_temporal_binding_superseded_at.up.sql
+          test -f dist/migrations/sqlite/000038_temporal_binding_superseded_at.up.sql
+          git rev-parse HEAD > dist/SOURCE_REVISION
+          (cd dist && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          (cd dist && sha256sum --check SHA256SUMS)
+
+  stage1-arm64-binary:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: tevriqorg/WeKnora
+          ref: ${{ env.WEKNORA_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+
+      - name: Build native linux/arm64 server artifact & relocated smoke
+        run: |
+          set -euo pipefail
+          uname -m
+          mkdir -p dist
+          go build -o dist/weknora-server ./cmd/server
+          file dist/weknora-server | grep -Ei 'aarch64|arm64'
+          jieba_module="$(go list -m -f '{{.Dir}}' github.com/yanyiwu/gojieba)"
+          cp -a "$jieba_module/deps/cppjieba/dict" dist/jieba
+          cp "$jieba_module/LICENSE" dist/JIEBA_LICENSE
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          cp -a config migrations dist/
+          git rev-parse HEAD > dist/SOURCE_REVISION
+          (cd dist && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          relocated="$RUNNER_TEMP/arm64-relocated"
+          mkdir -p "$relocated"
+          cp -a dist/. "$relocated/"
+          (cd "$relocated" && sha256sum --check SHA256SUMS)
+          JIEBA_DICT_DIR="$relocated/jieba" WEKNORA_RUNTIME_ROLE=artifact_smoke_invalid "$relocated/weknora-server" > "$RUNNER_TEMP/smoke.out" 2>&1 || true
+          grep -q 'Invalid runtime configuration' "$RUNNER_TEMP/smoke.out"
+          ! grep -q 'Dictionary file does not exist' "$RUNNER_TEMP/smoke.out"
+          echo "Native linux/arm64 relocated smoke PASS"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: p2-aibox-0.9-stage1-linux-arm64
+          path: dist/
+          retention-days: 14
+
+  stage1-arm64-docker:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: tevriqorg/WeKnora
+          ref: ${{ env.WEKNORA_SHA }}
+          persist-credentials: false
+
+      - name: Build M4 ARM64 Docker image (WITH_ANYDOC=0, WITH_BROWSERSKILL=0)
+        run: |
+          set -euo pipefail
+          docker build             --platform linux/arm64             --build-arg WITH_ANYDOC=0             --build-arg WITH_BROWSERSKILL=0             -f docker/Dockerfile.app             -t weknora-aibox:0.9-stage1-arm64             .
+          docker run --rm -e WEKNORA_RUNTIME_ROLE=artifact_smoke_invalid weknora-aibox:0.9-stage1-arm64 > "$RUNNER_TEMP/docker-smoke.out" 2>&1 || true
+          grep -q 'Invalid runtime configuration' "$RUNNER_TEMP/docker-smoke.out"
+          echo "Native linux/arm64 Docker image smoke PASS"
